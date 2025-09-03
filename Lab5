@@ -1,0 +1,261 @@
+# LAB 5
+
+import sys, subprocess, importlib, warnings
+warnings.filterwarnings("ignore")
+
+def _pip_install(pkg):
+    try:
+        importlib.import_module(pkg.split("[")[0].split("==")[0])
+    except Exception:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", pkg, "-q"])
+
+for p in ["yfinance", "pandas", "numpy", "scikit-learn", "matplotlib", "vaderSentiment", "tqdm"]:
+    _pip_install(p)
+
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+import yfinance as yf
+from tqdm import tqdm
+from sklearn.linear_model import LinearRegression
+from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import KMeans
+from sklearn.metrics import mean_squared_error, r2_score, silhouette_score, calinski_harabasz_score, davies_bouldin_score
+import matplotlib.pyplot as plt
+
+_FINBERT_PIPELINE = None
+_FINBERT_AVAILABLE = False
+try:
+    import torch
+    from transformers import AutoTokenizer, AutoModelForSequenceClassification, pipeline
+    try:
+        model_name = "ProsusAI/finbert"
+        tok = AutoTokenizer.from_pretrained(model_name)
+        mdl = AutoModelForSequenceClassification.from_pretrained(model_name)
+        _FINBERT_PIPELINE = pipeline("text-classification", model=mdl, tokenizer=tok,
+                                     truncation=True, max_length=256, return_all_scores=True)
+        _FINBERT_AVAILABLE = True
+        print("FinBERT available: using FinBERT for sentiment scoring.")
+    except Exception:
+        _FINBERT_AVAILABLE = False
+except Exception:
+    _FINBERT_AVAILABLE = False
+
+if not _FINBERT_AVAILABLE:
+    from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+    _VADER = SentimentIntensityAnalyzer()
+    print("FinBERT not available - falling back to VADER for sentiment scoring.")
+
+def fetch_price_data(tickers, start, end):
+    data = yf.download(tickers, start=start, end=end, interval='1d', auto_adjust=True, progress=False)
+    if isinstance(data, pd.DataFrame) and 'Close' in data.columns:
+        close = data['Close']
+    else:
+        close = data
+    if isinstance(close, pd.Series):
+        close = close.to_frame()
+    close = close.dropna(how='all')
+    return close
+
+def _score_with_finbert(text):
+    try:
+        res = _FINBERT_PIPELINE(text)
+        scores = res[0]
+        score_map = {d['label'].lower(): d['score'] for d in scores}
+        sent = score_map.get('positive', 0.0) - score_map.get('negative', 0.0)
+        return float(sent)
+    except Exception:
+        return 0.0
+
+def _score_with_vader(text):
+    return float(_VADER.polarity_scores(text).get('compound', 0.0))
+
+def fetch_news_sentiment(tickers, start, end, max_per_ticker=200):
+    rows = []
+    start_ts = pd.Timestamp(start, tz='UTC')
+    end_ts = pd.Timestamp(end, tz='UTC') + pd.Timedelta(days=1)
+    for t in tqdm(tickers, desc="Tickers"):
+        try:
+            news = yf.Ticker(t).news or []
+        except Exception:
+            news = []
+        news = [n for n in news if 'title' in n]
+        news = sorted(news, key=lambda x: x.get('providerPublishTime', 0), reverse=True)[:max_per_ticker]
+        for n in news:
+            pt = n.get('providerPublishTime', None)
+            try:
+                ts = pd.to_datetime(pt, unit='s', utc=True)
+            except Exception:
+                ts = None
+            if ts is pd.NaT or ts is None:
+                continue
+            if not (start_ts <= ts < end_ts):
+                continue
+            title = n.get('title', '').strip()
+            if not title:
+                continue
+            sent = _score_with_finbert(title) if _FINBERT_AVAILABLE else _score_with_vader(title)
+            rows.append({"ticker": t, "date": ts.date(), "sentiment": sent})
+    if not rows:
+        return pd.DataFrame(columns=["ticker", "date", "sentiment"])
+    df = pd.DataFrame(rows)
+    df = df.groupby(["ticker", "date"], as_index=False)["sentiment"].mean()
+    return df
+
+def make_feature_table(prices, senti_df, lookahead=1):
+    prices = prices.sort_index()
+    rets = prices.pct_change().dropna(how='all')
+    rets_stacked = rets.stack().rename("ret").reset_index()
+    # ensure consistent column names
+    rets_stacked.columns = ["date", "ticker", "ret"]
+    rets_stacked["date"] = pd.to_datetime(rets_stacked["date"]).dt.date
+
+    vol = prices.pct_change().rolling(10).std()
+    vol_stacked = vol.stack().rename("vol").reset_index()
+    vol_stacked.columns = ["date", "ticker", "vol"]
+    vol_stacked["date"] = pd.to_datetime(vol_stacked["date"]).dt.date
+
+    s = senti_df.copy()
+    if "date" in s.columns:
+        # convert to date objects if datetime
+        if pd.api.types.is_datetime64_any_dtype(s["date"]):
+            s["date"] = s["date"].dt.date
+        else:
+            # try to coerce whatever it is into date
+            s["date"] = pd.to_datetime(s["date"], errors="coerce").dt.date
+
+    df = rets_stacked.merge(s, on=["ticker", "date"], how="left")
+    df = df.merge(vol_stacked, on=["ticker", "date"], how="left")
+    df["sentiment"] = df["sentiment"].fillna(0.0)
+    df["lag_ret"] = df.groupby("ticker")["ret"].shift(1)
+    df["target"] = df.groupby("ticker")["ret"].shift(-lookahead)
+    df = df.dropna(subset=["ret", "lag_ret", "vol", "target"])
+    df = df.sort_values(["date", "ticker"]).reset_index(drop=True)
+    return df
+
+def time_split(df, split_date):
+    split_date = pd.to_datetime(split_date).date()
+    train = df[df["date"] <= split_date].copy()
+    test = df[df["date"] > split_date].copy()
+    return train, test
+
+def train_lr(X, y):
+    m = LinearRegression().fit(X, y)
+    pred = m.predict(X)
+    return m, pred
+
+def metrics(y_true, y_pred):
+    mse = mean_squared_error(y_true, y_pred)
+    rmse = np.sqrt(mse)
+    mape = (np.abs((y_true - y_pred) / (np.where(y_true==0, 1e-9, y_true)))).mean()
+    r2 = r2_score(y_true, y_pred)
+    return {"MSE": mse, "RMSE": rmse, "MAPE": mape, "R2": r2}
+
+def run_kmeans(X, k, random_state=42):
+    kmeans = KMeans(n_clusters=k, random_state=random_state, n_init="auto").fit(X)
+    labels = kmeans.labels_
+    centers = kmeans.cluster_centers_
+    return kmeans, labels, centers
+
+def cluster_scores(X, labels):
+    s = silhouette_score(X, labels)
+    ch = calinski_harabasz_score(X, labels)
+    db = davies_bouldin_score(X, labels)
+    return {"silhouette": s, "calinski_harabasz": ch, "davies_bouldin": db}
+
+def sweep_k_scores(X, k_values):
+    out = []
+    for k in k_values:
+        kmeans, labels, _ = run_kmeans(X, k)
+        sc = cluster_scores(X, labels)
+        sc.update({"k": k, "inertia": kmeans.inertia_})
+        out.append(sc)
+    return pd.DataFrame(out)
+
+if __name__ == "__main__":
+    tickers = ["AAPL","MSFT","GOOGL","AMZN","META","NVDA","TSLA","JPM","V","PG","NFLX","AMD"]
+    end = datetime.utcnow().date()
+    start = end - timedelta(days=365)
+    split_date = end - timedelta(days=90)
+
+    print("Downloading prices...")
+    prices = fetch_price_data(tickers, start, end)
+    print("Fetching news & scoring sentiment...")
+    senti = fetch_news_sentiment(tickers, start, end)
+    print("Rows of sentiment collected:", len(senti))
+
+    print("Building features/targets...")
+    df = make_feature_table(prices, senti, lookahead=1)
+    if df.empty:
+        raise RuntimeError("Feature table is empty. Check that price/news data exists for the tickers and date range.")
+
+    train, test = time_split(df, split_date)
+
+    print("\nA1/A2: Linear Regression with one attribute: sentiment")
+    Xtr_1 = train[["sentiment"]].values
+    ytr = train["target"].values
+    Xte_1 = test[["sentiment"]].values
+    yte = test["target"].values
+    m1, ytrp1 = train_lr(Xtr_1, ytr)
+    ytep1 = m1.predict(Xte_1)
+    tr_m1 = metrics(ytr, ytrp1)
+    te_m1 = metrics(yte, ytep1)
+    print("Train:", tr_m1)
+    print("Test:", te_m1)
+
+    plt.figure(figsize=(6,4)); plt.scatter(ytr, ytrp1, s=6); plt.xlabel("y_train"); plt.ylabel("y_train_pred"); plt.title("A1: Train fit (sentiment → next-day return)"); plt.show()
+    plt.figure(figsize=(6,4)); plt.scatter(yte, ytep1, s=8); plt.xlabel("y_test"); plt.ylabel("y_test_pred"); plt.title("A2: Test fit (sentiment → next-day return)"); plt.show()
+
+    print("\nA3: Linear Regression with multiple attributes")
+    feats = ["sentiment", "lag_ret", "vol"]
+    Xtr = train[feats].values
+    Xte = test[feats].values
+    scaler = StandardScaler().fit(Xtr)
+    Xtr_s = scaler.transform(Xtr)
+    Xte_s = scaler.transform(Xte)
+    m2, ytrp2 = train_lr(Xtr_s, ytr)
+    ytep2 = m2.predict(Xte_s)
+    tr_m2 = metrics(ytr, ytrp2)
+    te_m2 = metrics(yte, ytep2)
+    print("Train:", tr_m2)
+    print("Test:", te_m2)
+
+    plt.figure(figsize=(6,4)); plt.scatter(ytr, ytrp2, s=6); plt.xlabel("y_train"); plt.ylabel("y_train_pred"); plt.title("A3: Train fit (multi-feature)"); plt.show()
+    plt.figure(figsize=(6,4)); plt.scatter(yte, ytep2, s=8); plt.xlabel("y_test"); plt.ylabel("y_test_pred"); plt.title("A3: Test fit (multi-feature)"); plt.show()
+
+    Xclu = pd.concat([
+        df.groupby("ticker")["sentiment"].mean(),
+        df.groupby("ticker")["lag_ret"].std().rename("lag_ret_std"),
+        df.groupby("ticker")["vol"].mean()
+    ], axis=1).dropna()
+    Xclu_values = StandardScaler().fit_transform(Xclu.values)
+
+    print("\nA4: KMeans (k=2)")
+    km2, labels2, centers2 = run_kmeans(Xclu_values, 2)
+    sc2 = cluster_scores(Xclu_values, labels2)
+    print("Scores (k=2):", sc2)
+
+    print("\nA5/A6: Sweep k and plot metrics")
+    ks = list(range(2, min(10, len(Xclu_values))+1))
+    grid = sweep_k_scores(Xclu_values, ks)
+
+    fig, ax = plt.subplots(figsize=(7,4)); ax.plot(grid['k'], grid['silhouette'], marker='o'); ax.set_xlabel('k'); ax.set_ylabel('Silhouette'); ax.set_title('Silhouette vs k'); plt.show()
+    fig, ax = plt.subplots(figsize=(7,4)); ax.plot(grid['k'], grid['calinski_harabasz'], marker='o'); ax.set_xlabel('k'); ax.set_ylabel('Calinski-Harabasz'); ax.set_title('CH vs k'); plt.show()
+    fig, ax = plt.subplots(figsize=(7,4)); ax.plot(grid['k'], grid['davies_bouldin'], marker='o'); ax.set_xlabel('k'); ax.set_ylabel('Davies-Bouldin'); ax.set_title('DB vs k'); plt.show()
+
+    print("\nA7: Elbow plot")
+    fig, ax = plt.subplots(figsize=(7,4)); ax.plot(grid['k'], grid['inertia'], marker='o'); ax.set_xlabel('k'); ax.set_ylabel('Inertia'); ax.set_title('Elbow (Inertia)'); plt.show()
+
+    agg_daily = df.groupby('date')[['sentiment','ret']].mean().dropna()
+    fig, ax = plt.subplots(figsize=(8,4)); agg_daily['sentiment'].rolling(7).mean().plot(ax=ax); ax.set_title('7D Avg Sentiment'); ax.set_xlabel('Date'); ax.set_ylabel('Sentiment'); plt.show()
+    fig, ax = plt.subplots(figsize=(8,4)); agg_daily['ret'].rolling(7).mean().plot(ax=ax); ax.set_title('7D Avg Market Return (mean across tickers)'); ax.set_xlabel('Date'); ax.set_ylabel('Return'); plt.show()
+
+    print("\nOptional: Simple daily long-only strategy from sentiment")
+    tmp = df.copy()
+    tmp["signal"] = tmp.groupby('ticker')['sentiment'].shift(0)
+    tmp = tmp.dropna(subset=['signal','target'])
+    tmp['w'] = tmp.groupby('date')['signal'].transform(lambda x: (x - x.mean())/(x.std()+1e-9))
+    tmp['w'] = tmp['w'].clip(-3,3)
+    tmp['pnl'] = tmp['w'] * tmp['target']
+    eq = tmp.groupby('date')['pnl'].mean().cumsum()
+    fig, ax = plt.subplots(figsize=(8,4)); eq.plot(ax=ax); ax.set_title('Cumulative P&L of Sentiment-Weighted Portfolio'); ax.set_xlabel('Date'); ax.set_ylabel('Cumulative Return'); plt.show()
